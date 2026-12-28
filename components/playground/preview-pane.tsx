@@ -1,8 +1,14 @@
-import { Maximize2Icon, Minimize2Icon, RotateCwIcon } from "lucide-react"
+import {
+  ContrastIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  RotateCwIcon,
+} from "lucide-react"
 import { useEffect, useRef } from "react"
 
 import { Button } from "@/components/ui/button"
 import { session, type SessionState } from "@/lib/playground/session"
+import { cn } from "@/lib/utils"
 
 import { IconButton } from "./icon-button"
 import { PaneHeader } from "./pane-header"
@@ -17,12 +23,16 @@ export function PreviewPane({
   onToggleMaximized: () => void
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const { paused, isResponsive, syntaxProblem } = state
+  const { matchTheme, paused, isResponsive, syntaxProblem } = state
 
   useEffect(() => session.attachPreview(containerRef.current!), [])
 
   return (
-    <section aria-label="Preview" className="flex h-full flex-col">
+    <section
+      aria-label="Preview"
+      data-pane="preview"
+      className="flex h-full flex-col"
+    >
       <PaneHeader className="pl-3" onDoubleClick={onToggleMaximized}>
         <h2 className="font-medium">Preview</h2>
         {syntaxProblem && (
@@ -36,6 +46,14 @@ export function PreviewPane({
           </button>
         )}
         <div className="ml-auto flex items-center gap-1">
+          <IconButton
+            label="Match the playground's theme"
+            aria-pressed={matchTheme}
+            className="not-aria-pressed:text-muted-foreground aria-pressed:bg-muted aria-pressed:text-foreground"
+            onClick={() => session.setMatchTheme(!matchTheme)}
+          >
+            <ContrastIcon />
+          </IconButton>
           <IconButton label="Reload preview" onClick={() => void session.run()}>
             <RotateCwIcon />
           </IconButton>
@@ -49,10 +67,14 @@ export function PreviewPane({
       </PaneHeader>
 
       <div className="relative min-h-0 flex-1">
-        {/* Pages expect a white canvas, whatever theme the playground uses. */}
+        {/* This shows through pages that don't set a background. Browsers only
+            let it when the iframe and its page have the same color scheme. */}
         <div
           ref={containerRef}
-          className="absolute inset-0 bg-white scheme-light [&>iframe]:absolute [&>iframe]:size-full"
+          className={cn(
+            "absolute inset-0 [&>iframe]:absolute [&>iframe]:size-full",
+            matchTheme ? "bg-background" : "bg-white scheme-light"
+          )}
         />
 
         {paused && (

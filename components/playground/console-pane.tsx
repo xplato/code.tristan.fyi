@@ -61,7 +61,7 @@ function LevelIcon({ level }: { level: ConsoleLevel }) {
 }
 
 function Value({
-  value,
+  value: initialValue,
   name,
   isTopLevel = false,
 }: {
@@ -70,6 +70,17 @@ function Value({
   isTopLevel?: boolean
 }) {
   const [isOpen, setIsOpen] = useState(false)
+  const [fetchedValue, setFetchedValue] = useState<ConsoleValue | null>(null)
+  const value = fetchedValue ?? initialValue
+
+  async function toggle() {
+    if (!value.entries && value.handle !== undefined) {
+      const result = await session.expand(value.handle)
+      setFetchedValue(result ?? { kind: "keyword", text: "[Gone]" })
+    }
+    setIsOpen(!isOpen)
+  }
+
   const label = name !== undefined && (
     <span className="text-muted-foreground">{name}: </span>
   )
@@ -83,7 +94,7 @@ function Value({
     </span>
   )
 
-  if (!value.entries) {
+  if (!value.entries && value.handle === undefined) {
     return (
       <span className={cn(name !== undefined && "block pl-4")}>
         {label}
@@ -98,7 +109,7 @@ function Value({
       <button
         type="button"
         aria-expanded={isOpen}
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => void toggle()}
         className="rounded-sm text-left outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
       >
         <Chevron className="mr-0.5 mb-0.5 inline size-3.5 text-muted-foreground" />
@@ -107,7 +118,7 @@ function Value({
       </button>
       {isOpen && (
         <span className="block pl-4">
-          {value.entries.map(([key, item], index) => (
+          {value.entries?.map(([key, item], index) => (
             <Value key={index} name={key} value={item} />
           ))}
         </span>

@@ -12,7 +12,11 @@ export type ConsoleValue = {
     | "error"
   text: string
   entries?: [key: string, value: ConsoleValue][]
+  /** Set when there's more to see, which an `expand` command will fetch. */
+  handle?: number
 }
+
+export type ColorScheme = "light" | "dark"
 
 export type StorageAreas = {
   local: Record<string, string>
@@ -38,10 +42,19 @@ export type PreviewMessage =
       location: RawLocation
     }
   | { type: "clear" }
+  | { type: "expanded"; handle: number; value: ConsoleValue | null }
   | { type: "storage"; area: keyof StorageAreas; data: Record<string, string> }
-  | { type: "shortcut"; key: string; code: string; alt: boolean }
+  | { type: "shortcut"; keys: ShortcutKeys }
 
-export type PreviewCommand = { type: "ping" } | { type: "css"; css: string }
+export type ShortcutKeys = Pick<
+  KeyboardEvent,
+  "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"
+>
+
+export type PreviewCommand =
+  | { type: "ping" }
+  | { type: "css"; css: string }
+  | { type: "expand"; handle: number }
 
 /** Fills the config placeholder in runtime.iframe.js. */
 export type RuntimeConfig = {
@@ -51,5 +64,7 @@ export type RuntimeConfig = {
   /** What to call the script in stack traces, in place of its blob URL. */
   scriptName: string
   isModule: boolean
+  /** Overrides the browser's preference. */
+  colorScheme: ColorScheme | null
   imports: string[]
 }

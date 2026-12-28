@@ -11,7 +11,6 @@ import {
 import { Group, Panel, useGroupRef, usePanelRef } from "react-resizable-panels"
 
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { monaco } from "@/lib/playground/monaco"
 import {
   getShortcut,
   session,
@@ -19,10 +18,12 @@ import {
 } from "@/lib/playground/session"
 import { PANES, type PaneId } from "@/lib/playground/workspace"
 
+import { ClearDialog } from "./clear-dialog"
 import { ConsolePane } from "./console-pane"
 import { EditorPane } from "./editor-pane"
 import { PreviewPane } from "./preview-pane"
 import { ResizeHandle } from "./resize-handle"
+import { ShortcutsDialog } from "./shortcuts-dialog"
 import { Toolbar } from "./toolbar"
 import { HEADER_HEIGHT, useEditorStack } from "./use-editor-stack"
 
@@ -45,6 +46,16 @@ function useIsNarrow() {
   )
 }
 
+/** Whether a plain character would be typed into something. */
+function isTyping(event: KeyboardEvent) {
+  const target = event.target as Element
+  return Boolean(
+    target.closest?.(
+      "input, textarea, select, [contenteditable], .monaco-editor"
+    )
+  )
+}
+
 export default function Playground() {
   const state = useSyncExternalStore(session.subscribe, session.getState)
   const isNarrow = useIsNarrow()
@@ -57,6 +68,8 @@ export default function Playground() {
   const [isConsoleCollapsed, setIsConsoleCollapsed] = useState(false)
   const [isPreviewMaximized, setIsPreviewMaximized] = useState(false)
   const editorsSize = useRef(50)
+  const [dialog, setDialog] = useState<"shortcuts" | "clear" | null>(null)
+  const isPaletteNext = useRef(false)
 
   function setPreviewMaximized(isMaximized: boolean) {
     const editors = isMaximized ? 0 : editorsSize.current
@@ -68,23 +81,72 @@ export default function Playground() {
     else consoleRef.current?.collapse()
   }
 
+  /** Undoes whatever is maximized, or maximizes the pane with focus. */
+  function toggleMaximized() {
+    const focused =
+      document.activeElement?.closest<HTMLElement>("[data-pane]")?.dataset.pane
+    if (isPreviewMaximized || (focused === "preview" && !stack.maximized)) {
+      setPreviewMaximized(!isPreviewMaximized)
+    } else {
+      stack.toggleMaximized(
+        stack.maximized ??
+          PANES.find((pane) => pane === focused) ??
+          session.focusedPane
+      )
+    }
+  }
+
+  function openPalette() {
+    if (dialog) {
+      // Wait for the dialog to give focus back, or it would close the palette.
+      isPaletteNext.current = true
+      setDialog(null)
+      return
+    }
+    if (isPreviewMaximized) setPreviewMaximized(false)
+    // Editors measure themselves after the layout change has been painted.
+    requestAnimationFrame(() => session.openPalette())
+  }
+
   function runCommand(command: SessionCommand) {
-    if (command === "run") void session.run()
-    else if (command === "format") void session.format()
-    else if (command === "toggleConsole") toggleConsole()
-    else if (command === "toggleTheme") setTheme(isDark ? "light" : "dark")
-    else {
-      if (isPreviewMaximized) setPreviewMaximized(false)
-      stack.show(command.focus)
-      session.focusEditor(command.focus)
+    switch (command) {
+      case "run":
+        void session.run()
+        break
+      case "format":
+        void session.format()
+        break
+      case "clear":
+        if (!state.isEmpty) setDialog("clear")
+        break
+      case "toggleConsole":
+        toggleConsole()
+        break
+      case "toggleMaximized":
+        toggleMaximized()
+        break
+      case "toggleTheme":
+        setTheme(isDark ? "light" : "dark")
+        break
+      case "openPalette":
+        openPalette()
+        break
+      case "showShortcuts":
+        setDialog("shortcuts")
+        break
+      default:
+        if (isPreviewMaximized) setPreviewMaximized(false)
+        stack.show(command.focus)
+        session.focusEditor(command.focus)
     }
   }
 
   const onCommand = useEffectEvent(runCommand)
-  const onOpenPalette = useEffectEvent(() => {
-    if (isPreviewMaximized) setPreviewMaximized(false)
-    // Editors measure themselves after the layout change has been painted.
-    requestAnimationFrame(() => session.openPalette())
+  const onShortcut = useEffectEvent((command: SessionCommand) => {
+    // The page behind a dialog stays put, but the shortcuts dialog lists the
+    // palette's key, so that one works.
+    if (dialog && !(dialog === "shortcuts" && command === "openPalette")) return
+    runCommand(command)
   })
 
   useEffect(() => {
@@ -92,17 +154,11 @@ export default function Playground() {
 
     // Capturing, so these win over the editor's own shortcuts.
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "F1") {
-        event.preventDefault()
-        event.stopPropagation()
-        onOpenPalette()
-        return
-      }
       const command = getShortcut(event)
-      if (!command) return
+      if (!command || (event.key === "?" && isTyping(event))) return
       event.preventDefault()
       event.stopPropagation()
-      if (!event.repeat) onCommand(command)
+      if (!event.repeat) onShortcut(command)
     }
     window.addEventListener("keydown", onKeyDown, { capture: true })
     return () => {
@@ -111,20 +167,14 @@ export default function Playground() {
   }, [])
 
   useEffect(() => {
-    monaco.editor.setTheme(isDark ? "playground-dark" : "playground-light")
+    session.setTheme(isDark ? "dark" : "light")
   }, [isDark])
 
   return (
     <TooltipProvider delay={500}>
       {/* The iframe would otherwise swallow the pointer partway through a drag. */}
       <div className="flex h-dvh flex-col overflow-hidden has-data-[separator=active]:[&_iframe]:pointer-events-none">
-        <Toolbar
-          state={state}
-          isDark={isDark}
-          onRun={() => runCommand("run")}
-          onFormat={() => runCommand("format")}
-          onToggleTheme={() => runCommand("toggleTheme")}
-        />
+        <Toolbar state={state} isDark={isDark} onCommand={runCommand} />
 
         <Group
           id="main"
@@ -234,6 +284,24 @@ export default function Playground() {
           </Panel>
         </Group>
       </div>
+
+      <ShortcutsDialog
+        isOpen={dialog === "shortcuts"}
+        onOpenChange={(isOpen) => setDialog(isOpen ? "shortcuts" : null)}
+        onClosed={() => {
+          if (!isPaletteNext.current) return
+          isPaletteNext.current = false
+          openPalette()
+        }}
+      />
+      <ClearDialog
+        isOpen={dialog === "clear"}
+        onOpenChange={(isOpen) => setDialog(isOpen ? "clear" : null)}
+        onConfirm={() => {
+          session.clearCode()
+          setDialog(null)
+        }}
+      />
     </TooltipProvider>
   )
 }

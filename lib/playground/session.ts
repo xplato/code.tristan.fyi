@@ -1,16 +1,20 @@
 import {
   buildDocument,
+  forceColorScheme,
   locate,
   type PreviewDocument,
   type SourceLocation,
 } from "./build-document"
 import { compileScript, type SyntaxProblem } from "./compile"
+import { downloadFiles } from "./download"
 import { autoCloseTags, monaco } from "./monaco"
 import { PreviewFrame } from "./preview-frame"
 import type {
+  ColorScheme,
   ConsoleLevel,
   ConsoleValue,
   PreviewMessage,
+  ShortcutKeys,
   StorageAreas,
 } from "./protocol"
 import {
@@ -44,6 +48,9 @@ export type ConsoleEntry = {
 export type SessionState = {
   language: ScriptLanguage
   autoRun: boolean
+  matchTheme: boolean
+  /** No code in any of the panes. */
+  isEmpty: boolean
   entries: ConsoleEntry[]
   /** Set while an automatic run is held back by code that doesn't parse. */
   syntaxProblem: SyntaxProblem | null
@@ -57,7 +64,15 @@ export type SessionState = {
 }
 
 export type SessionCommand =
-  "run" | "format" | "toggleConsole" | "toggleTheme" | { focus: PaneId }
+  | "run"
+  | "format"
+  | "clear"
+  | "toggleConsole"
+  | "toggleMaximized"
+  | "toggleTheme"
+  | "openPalette"
+  | "showShortcuts"
+  | { focus: PaneId }
 
 const RUN_DELAY = 400
 const SAVE_DELAY = 250
@@ -110,6 +125,9 @@ class PlaygroundSession {
   /** Set by the UI, which owns the layout and theme. */
   onCommand: (command: SessionCommand) => void = () => {}
 
+  /** The editor that has focus, or had it last. */
+  focusedPane: PaneId = "html"
+
   private state: SessionState
   private readonly listeners = new Set<() => void>()
 
@@ -121,6 +139,9 @@ class PlaygroundSession {
 
   private frame: PreviewFrame | null = null
   private document: PreviewDocument | null = null
+  /** What `document` was built from, to rebuild it when the theme changes. */
+  private source: (Code & { mappings: string | null }) | null = null
+  private theme: ColorScheme = "light"
   private readonly storage: StorageAreas = { local: {}, session: {} }
   private runId = 0
   private runTimer = 0
@@ -132,9 +153,13 @@ class PlaygroundSession {
   private entryId = 0
   private pendingEntries: ConsoleEntry[] = []
   private entriesTimer = 0
+  private readonly expansions = new Map<
+    number,
+    (value: ConsoleValue | null) => void
+  >()
 
   constructor() {
-    const { code, language, autoRun } = loadWorkspace()
+    const { code, language, autoRun, matchTheme } = loadWorkspace()
     this.models = {
       html: getModel(code.html, "html", FILES.html),
       css: getModel(code.css, "css", FILES.css),
@@ -143,6 +168,8 @@ class PlaygroundSession {
     this.state = {
       language,
       autoRun,
+      matchTheme,
+      isEmpty: this.isEmpty(),
       entries: [],
       syntaxProblem: null,
       paused: runningFlag.get() ? "crashed" : null,
@@ -203,6 +230,7 @@ class PlaygroundSession {
     })
     if (pane === "html") autoCloseTags(editor)
     this.addPaletteActions(editor)
+    editor.onDidFocusEditorWidget(() => (this.focusedPane = pane))
     // Character widths are measured on creation, maybe before the font loads.
     void document.fonts.ready.then(() => monaco.editor.remeasureFonts())
 
@@ -280,6 +308,23 @@ class PlaygroundSession {
     this.scheduleRun()
   }
 
+  clearCode() {
+    this.replaceCode({ html: "", css: "", script: "" })
+  }
+
+  /** Downloads each pane as a file, skipping empty ones. */
+  download() {
+    const files = PANES.map((pane) => ({
+      name: this.models[pane].uri.path.slice(1),
+      text: this.models[pane].getValue(),
+    }))
+    return downloadFiles(files.filter(({ text }) => text.trim() !== ""))
+  }
+
+  private isEmpty() {
+    return PANES.every((pane) => this.models[pane].getValue().trim() === "")
+  }
+
   private replaceCode(code: Code) {
     for (const pane of PANES) replaceText(this.models[pane], code[pane])
   }
@@ -291,6 +336,8 @@ class PlaygroundSession {
         delete formatErrors[pane]
         this.setState({ formatErrors })
       }
+      const isEmpty = this.isEmpty()
+      if (isEmpty !== this.state.isEmpty) this.setState({ isEmpty })
       this.scheduleSave()
       if (pane === "css") this.updateCss()
       else this.scheduleRun()
@@ -319,7 +366,14 @@ class PlaygroundSession {
       ["Format All Panes", () => this.onCommand("format")],
       ["Toggle Console", () => this.onCommand("toggleConsole")],
       ["Toggle Dark Mode", () => this.onCommand("toggleTheme")],
+      ["Expand or Restore Pane", () => this.onCommand("toggleMaximized")],
       ["Toggle Auto Run", () => this.setAutoRun(!this.state.autoRun)],
+      [
+        "Toggle Preview Theme Matching",
+        () => this.setMatchTheme(!this.state.matchTheme),
+      ],
+      ["Download Files", () => void this.download()],
+      ["Keyboard Shortcuts", () => this.onCommand("showShortcuts")],
       [
         "Reset to Starter Code",
         () =>
@@ -328,10 +382,7 @@ class PlaygroundSession {
             script: STARTER_SCRIPTS[this.state.language],
           }),
       ],
-      [
-        "Clear All Code",
-        () => this.replaceCode({ html: "", css: "", script: "" }),
-      ],
+      ["Clear All Code", () => this.onCommand("clear")],
     ]
     for (const [label, run] of actions) {
       editor.addAction({
@@ -356,6 +407,7 @@ class PlaygroundSession {
       this.frame?.dispose()
       this.frame = null
       this.document = null
+      this.source = null
     }
   }
 
@@ -363,6 +415,19 @@ class PlaygroundSession {
     this.setState({ autoRun })
     this.scheduleSave()
     this.scheduleRun()
+  }
+
+  setMatchTheme(matchTheme: boolean) {
+    this.setState({ matchTheme })
+    this.scheduleSave()
+    this.load()
+  }
+
+  setTheme(theme: ColorScheme) {
+    monaco.editor.setTheme(`playground-${theme}`)
+    if (theme === this.theme) return
+    this.theme = theme
+    if (this.state.matchTheme) this.load()
   }
 
   async run({ isManual = true } = {}) {
@@ -378,17 +443,14 @@ class PlaygroundSession {
         return
       }
 
-      this.document = buildDocument({
+      this.source = {
         html: this.models.html.getValue(),
         css: this.models.css.getValue(),
         script: code,
         mappings,
-        storage: this.storage,
-      })
-      this.pendingEntries = []
-      this.setState({ entries: [], paused: null, syntaxProblem: null })
-      runningFlag.set(true)
-      this.frame.load(this.document.source)
+      }
+      this.setState({ paused: null, syntaxProblem: null })
+      this.load()
     } catch (error) {
       // The model is disposed mid-compile when switching between TS and JS.
       if (id !== this.runId) return
@@ -396,6 +458,24 @@ class PlaygroundSession {
         { kind: "error", text: `Couldn't compile the script. ${error}` },
       ])
     }
+  }
+
+  /** Starts the preview over with the code from the last run. */
+  private load() {
+    if (!this.source || !this.frame || this.state.paused) return
+    this.document = buildDocument({
+      ...this.source,
+      storage: this.storage,
+      colorScheme: this.previewScheme,
+    })
+    this.expansions.clear()
+    this.clearConsole()
+    runningFlag.set(true)
+    this.frame.load(this.document.source)
+  }
+
+  private get previewScheme() {
+    return this.state.matchTheme ? this.theme : null
   }
 
   /** Discards a preview that has stopped responding. */
@@ -412,6 +492,14 @@ class PlaygroundSession {
     this.setState({ entries: [] })
   }
 
+  /** Fetches the rest of a logged value, or null if it's gone. */
+  expand(handle: number) {
+    return new Promise<ConsoleValue | null>((resolve) => {
+      this.expansions.set(handle, resolve)
+      this.frame?.post({ type: "expand", handle })
+    })
+  }
+
   private scheduleRun() {
     window.clearTimeout(this.runTimer)
     if (!this.state.autoRun || this.state.paused) return
@@ -423,8 +511,12 @@ class PlaygroundSession {
 
   /** Applies CSS to the running page, so its state survives. */
   private updateCss() {
-    if (!this.state.autoRun || this.state.paused) return
-    this.frame?.post({ type: "css", css: this.models.css.getValue() })
+    if (!this.state.autoRun || this.state.paused || !this.source) return
+    this.source.css = this.models.css.getValue()
+    this.frame?.post({
+      type: "css",
+      css: forceColorScheme(this.source.css, this.previewScheme),
+    })
   }
 
   private handleMessage = (message: PreviewMessage) => {
@@ -444,18 +536,15 @@ class PlaygroundSession {
       case "clear":
         this.clearConsole()
         break
+      case "expanded":
+        this.expansions.get(message.handle)?.(message.value)
+        this.expansions.delete(message.handle)
+        break
       case "storage":
         this.storage[message.area] = message.data
         break
       case "shortcut": {
-        const command = getShortcut({
-          key: message.key,
-          code: message.code,
-          altKey: message.alt,
-          ctrlKey: !message.alt,
-          metaKey: false,
-          shiftKey: false,
-        })
+        const command = getShortcut(message.keys)
         if (command) this.onCommand(command)
         break
       }
@@ -514,6 +603,7 @@ class PlaygroundSession {
       },
       language: this.state.language,
       autoRun: this.state.autoRun,
+      matchTheme: this.state.matchTheme,
     }
   }
 
@@ -545,14 +635,14 @@ class PlaygroundSession {
   }
 }
 
-/** Maps a key press to a command, or null if it isn't one of ours. */
-export function getShortcut(
-  event: Pick<
-    KeyboardEvent,
-    "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"
-  >
-): SessionCommand | null {
+/**
+ * Maps a key press to a command, or null if it isn't one of ours. Callers have
+ * to leave "?" alone while the user is typing.
+ */
+export function getShortcut(event: ShortcutKeys): SessionCommand | null {
   const mod = event.ctrlKey || event.metaKey
+  if (event.key === "F1") return "openPalette"
+  if (event.key === "?") return mod || event.altKey ? null : "openPalette"
   if (event.shiftKey) return null
   if (event.altKey) {
     // By position, because Option changes the character on a Mac.
@@ -567,6 +657,8 @@ export function getShortcut(
       return "format"
     case "j":
       return "toggleConsole"
+    case "p":
+      return "toggleMaximized"
     default:
       return null
   }

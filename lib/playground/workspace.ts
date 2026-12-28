@@ -11,6 +11,8 @@ export type Workspace = {
   code: Code
   language: ScriptLanguage
   autoRun: boolean
+  /** Whether the preview follows the playground's light or dark theme. */
+  matchTheme: boolean
 }
 
 export type Layouts = Partial<Record<LayoutId, PanelSizes>>
@@ -72,6 +74,7 @@ const DEFAULT_WORKSPACE: Workspace = {
   code: STARTER_CODE,
   language: "typescript",
   autoRun: true,
+  matchTheme: false,
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -100,6 +103,7 @@ export function parseWorkspace(json: string | null): Workspace | null {
       code: code as Code,
       language: data.language === "javascript" ? "javascript" : "typescript",
       autoRun: data.autoRun !== false,
+      matchTheme: data.matchTheme === true,
     }
   } catch {
     return null

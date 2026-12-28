@@ -73,7 +73,11 @@ export function EditorPane({
   useEffect(() => session.attachEditor(pane, containerRef.current!), [pane])
 
   return (
-    <section aria-label={label} className="flex h-full flex-col">
+    <section
+      aria-label={label}
+      data-pane={pane}
+      className="flex h-full flex-col"
+    >
       <PaneHeader
         className={cn(isCollapsed && "cursor-pointer")}
         onClick={onShow}

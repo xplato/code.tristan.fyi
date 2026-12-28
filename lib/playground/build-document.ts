@@ -1,4 +1,9 @@
-import type { RawLocation, RuntimeConfig, StorageAreas } from "./protocol"
+import type {
+  ColorScheme,
+  RawLocation,
+  RuntimeConfig,
+  StorageAreas,
+} from "./protocol"
 import runtime from "./runtime.iframe.js"
 import { originalPosition } from "./source-map"
 import type { PaneId } from "./workspace"
@@ -62,18 +67,34 @@ function toInlineJson(value: unknown) {
   return JSON.stringify(value).replaceAll("<", "\\u003c")
 }
 
+/**
+ * Settles prefers-color-scheme queries in favor of `scheme`. Browsers only
+ * answer them with their own preference, not the theme picked in the playground.
+ */
+export function forceColorScheme(source: string, scheme: ColorScheme | null) {
+  if (!scheme) return source
+  return source.replace(
+    /\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)/gi,
+    (_, wanted: string) =>
+      wanted.toLowerCase() === scheme ? "(min-width: 0)" : "(max-width: 0)"
+  )
+}
+
 export function buildDocument({
   html,
   css,
   script,
   mappings,
   storage,
+  colorScheme,
 }: {
   html: string
   css: string
   script: string
   mappings: string | null
   storage: StorageAreas
+  /** Makes the page light or dark, or null to leave it to the browser. */
+  colorScheme: ColorScheme | null
 }): PreviewDocument {
   const imports = findImports(script)
 
@@ -95,6 +116,7 @@ export function buildDocument({
     script: `${script}\n//# sourceURL=${SCRIPT_NAME}\n`,
     scriptName: SCRIPT_NAME,
     isModule: needsModule(script),
+    colorScheme,
     imports,
   }
 
@@ -104,12 +126,15 @@ export function buildDocument({
       ? `<script type="importmap">${toInlineJson(importMap)}</script>`
       : "",
     `<script>${runtime.replace("__CONFIG__", () => toInlineJson(config))}</script>`,
-    `<style data-playground>${css.replace(/<(?=\/style)/gi, "<\\")}</style>`,
+    colorScheme
+      ? `<style>:root { color-scheme: ${colorScheme} !important }</style>`
+      : "",
+    `<style data-playground>${forceColorScheme(css, colorScheme).replace(/<(?=\/style)/gi, "<\\")}</style>`,
     "\n",
   ].join("")
 
   return {
-    source: head + html,
+    source: head + forceColorScheme(html, colorScheme),
     htmlStartLine: head.split("\n").length,
     mappings,
   }
