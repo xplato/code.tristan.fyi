@@ -16,16 +16,20 @@ import {
   session,
   type SessionCommand,
 } from "@/lib/playground/session"
-import { PANES, type PaneId } from "@/lib/playground/workspace"
+import { hasSavedCode, PANES, type PaneId } from "@/lib/playground/workspace"
 
 import { ClearDialog } from "./clear-dialog"
 import { ConsolePane } from "./console-pane"
 import { EditorPane } from "./editor-pane"
+import { KeepDialog } from "./keep-dialog"
 import { PreviewPane } from "./preview-pane"
 import { ResizeHandle } from "./resize-handle"
+import { ShareDialog } from "./share-dialog"
+import { SharedBanner } from "./shared-banner"
 import { ShortcutsDialog } from "./shortcuts-dialog"
 import { Toolbar } from "./toolbar"
 import { HEADER_HEIGHT, useEditorStack } from "./use-editor-stack"
+import { type SharedLink, useShare } from "./use-share"
 
 const PANE_LABELS: Record<PaneId, string> = {
   html: "HTML",
@@ -33,6 +37,8 @@ const PANE_LABELS: Record<PaneId, string> = {
   script: "Script",
 }
 const MIN_PANE_HEIGHT = 96
+/** Low enough for all three editors to stay open on a small phone. */
+const MIN_NARROW_EDITOR_HEIGHT = 72
 
 const narrowScreen = window.matchMedia("(max-width: 767px)")
 
@@ -68,7 +74,11 @@ export default function Playground() {
   const [isConsoleCollapsed, setIsConsoleCollapsed] = useState(false)
   const [isPreviewMaximized, setIsPreviewMaximized] = useState(false)
   const editorsSize = useRef(50)
-  const [dialog, setDialog] = useState<"shortcuts" | "clear" | null>(null)
+  const [dialog, setDialog] = useState<
+    "shortcuts" | "clear" | "keep" | "share" | null
+  >(null)
+  const { isCopied, share } = useShare()
+  const [sharedLink, setSharedLink] = useState<SharedLink | null>(null)
   const isPaletteNext = useRef(false)
 
   function setPreviewMaximized(isMaximized: boolean) {
@@ -108,6 +118,13 @@ export default function Playground() {
     requestAnimationFrame(() => session.openPalette())
   }
 
+  async function shareCode() {
+    const link = await share()
+    if (!link) return
+    setSharedLink(link)
+    setDialog("share")
+  }
+
   function runCommand(command: SessionCommand) {
     switch (command) {
       case "run":
@@ -115,6 +132,9 @@ export default function Playground() {
         break
       case "format":
         void session.format()
+        break
+      case "share":
+        if (!state.isEmpty) void shareCode()
         break
       case "clear":
         if (!state.isEmpty) setDialog("clear")
@@ -174,7 +194,21 @@ export default function Playground() {
     <TooltipProvider delay={500}>
       {/* The iframe would otherwise swallow the pointer partway through a drag. */}
       <div className="flex h-dvh flex-col overflow-hidden has-data-[separator=active]:[&_iframe]:pointer-events-none">
-        <Toolbar state={state} isDark={isDark} onCommand={runCommand} />
+        <Toolbar
+          state={state}
+          isDark={isDark}
+          isLinkCopied={isCopied}
+          onCommand={runCommand}
+        />
+        {state.shared && (
+          <SharedBanner
+            shared={state.shared}
+            onKeep={() => {
+              if (hasSavedCode()) setDialog("keep")
+              else session.keepShared()
+            }}
+          />
+        )}
 
         <Group
           id="main"
@@ -219,7 +253,9 @@ export default function Playground() {
                   id={pane}
                   collapsible
                   collapsedSize={HEADER_HEIGHT}
-                  minSize={MIN_PANE_HEIGHT}
+                  minSize={
+                    isNarrow ? MIN_NARROW_EDITOR_HEIGHT : MIN_PANE_HEIGHT
+                  }
                   onResize={({ inPixels }) =>
                     stack.onPaneResize(pane, inPixels)
                   }
@@ -301,6 +337,19 @@ export default function Playground() {
           session.clearCode()
           setDialog(null)
         }}
+      />
+      <KeepDialog
+        isOpen={dialog === "keep"}
+        onOpenChange={(isOpen) => setDialog(isOpen ? "keep" : null)}
+        onConfirm={() => {
+          session.keepShared()
+          setDialog(null)
+        }}
+      />
+      <ShareDialog
+        link={sharedLink}
+        isOpen={dialog === "share"}
+        onOpenChange={(isOpen) => setDialog(isOpen ? "share" : null)}
       />
     </TooltipProvider>
   )

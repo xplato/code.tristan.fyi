@@ -17,6 +17,7 @@ import type {
   ShortcutKeys,
   StorageAreas,
 } from "./protocol"
+import { clearLink, createLink, type OpenedLink, readLink } from "./share"
 import {
   type Code,
   type LayoutId,
@@ -30,6 +31,7 @@ import {
   saveLayouts,
   saveWorkspace,
   type ScriptLanguage,
+  sharedDraft,
   STARTER_CODE,
   STARTER_SCRIPTS,
   type Workspace,
@@ -49,6 +51,8 @@ export type SessionState = {
   language: ScriptLanguage
   autoRun: boolean
   matchTheme: boolean
+  /** Whether this is a temporary copy of someone's code, or meant to be. */
+  shared: "viewing" | "broken" | null
   /** No code in any of the panes. */
   isEmpty: boolean
   entries: ConsoleEntry[]
@@ -66,6 +70,7 @@ export type SessionState = {
 export type SessionCommand =
   | "run"
   | "format"
+  | "share"
   | "clear"
   | "toggleConsole"
   | "toggleMaximized"
@@ -128,6 +133,8 @@ class PlaygroundSession {
   /** The editor that has focus, or had it last. */
   focusedPane: PaneId = "html"
 
+  /** Identifies the shared code being viewed, if this isn't the user's own. */
+  private sharedHash: string | null
   private state: SessionState
   private readonly listeners = new Set<() => void>()
 
@@ -158,8 +165,17 @@ class PlaygroundSession {
     (value: ConsoleValue | null) => void
   >()
 
-  constructor() {
-    const { code, language, autoRun, matchTheme } = loadWorkspace()
+  constructor(link: OpenedLink | "broken" | null) {
+    const isBroken = link === "broken"
+    this.sharedHash = link && !isBroken ? link.hash : null
+    if (isBroken) clearLink()
+
+    let workspace = loadWorkspace()
+    if (link && !isBroken) {
+      const { hash, code, language } = link
+      workspace = sharedDraft.load(hash) ?? { ...workspace, code, language }
+    }
+    const { code, language, autoRun, matchTheme } = workspace
     this.models = {
       html: getModel(code.html, "html", FILES.html),
       css: getModel(code.css, "css", FILES.css),
@@ -169,10 +185,11 @@ class PlaygroundSession {
       language,
       autoRun,
       matchTheme,
+      shared: isBroken ? "broken" : link && "viewing",
       isEmpty: this.isEmpty(),
       entries: [],
       syntaxProblem: null,
-      paused: runningFlag.get() ? "crashed" : null,
+      paused: runningFlag.has(this.runSource) ? "crashed" : null,
       isResponsive: true,
       saveFailed: false,
       problems: { html: 0, css: 0, script: 0 },
@@ -184,6 +201,9 @@ class PlaygroundSession {
     monaco.editor.onDidChangeMarkers(this.updateProblems)
     window.addEventListener("storage", this.handleStorageEvent)
     window.addEventListener("pagehide", this.handlePageHide)
+    window.addEventListener("pageshow", this.handlePageShow)
+    // A link pasted into this tab only changes the hash.
+    window.addEventListener("hashchange", () => location.reload())
     document.addEventListener("visibilitychange", this.flushSave)
   }
 
@@ -372,6 +392,7 @@ class PlaygroundSession {
         "Toggle Preview Theme Matching",
         () => this.setMatchTheme(!this.state.matchTheme),
       ],
+      ["Copy Share Link", () => this.onCommand("share")],
       ["Download Files", () => void this.download()],
       ["Keyboard Shortcuts", () => this.onCommand("showShortcuts")],
       [
@@ -470,8 +491,13 @@ class PlaygroundSession {
     })
     this.expansions.clear()
     this.clearConsole()
-    runningFlag.set(true)
+    runningFlag.set(this.runSource)
     this.frame.load(this.document.source)
+  }
+
+  /** Tells the user's code from shared code, so one hanging won't pause both. */
+  private get runSource() {
+    return this.sharedHash ?? "own"
   }
 
   private get previewScheme() {
@@ -483,7 +509,7 @@ class PlaygroundSession {
     window.clearTimeout(this.runTimer)
     this.runId += 1
     this.frame?.clear()
-    runningFlag.set(false)
+    runningFlag.clear()
     this.setState({ paused: "stopped" })
   }
 
@@ -522,7 +548,7 @@ class PlaygroundSession {
   private handleMessage = (message: PreviewMessage) => {
     switch (message.type) {
       case "ready":
-        runningFlag.set(false)
+        runningFlag.clear()
         // Catches CSS edits made while the page was loading.
         this.updateCss()
         break
@@ -581,6 +607,37 @@ class PlaygroundSession {
     this.setState({ entries: entries.slice(-MAX_ENTRIES) })
   }
 
+  // --- Sharing ---------------------------------------------------------------
+
+  createLink() {
+    return createLink(this.getWorkspace())
+  }
+
+  /** Makes the shared code the user's own, replacing what they had saved. */
+  keepShared() {
+    if (!this.sharedHash) return
+    window.clearTimeout(this.saveTimer)
+    const workspace = this.getWorkspace()
+    if (!saveWorkspace(workspace)) {
+      this.setState({ saveFailed: true })
+      return
+    }
+    this.savedJson = JSON.stringify(workspace)
+    sharedDraft.remove(this.sharedHash)
+    this.sharedHash = null
+    clearLink()
+    this.setState({ shared: null, saveFailed: false })
+  }
+
+  /** Opens the user's own code. Going back in the browser undoes this. */
+  leaveShared() {
+    location.assign(location.pathname + location.search)
+  }
+
+  dismissBrokenLink() {
+    this.setState({ shared: null })
+  }
+
   // --- Saving ----------------------------------------------------------------
 
   saveLayout(id: LayoutId, sizes: PanelSizes) {
@@ -612,7 +669,9 @@ class PlaygroundSession {
     const workspace = this.getWorkspace()
     const json = JSON.stringify(workspace)
     if (json === this.savedJson) return
-    const saved = saveWorkspace(workspace)
+    const saved = this.sharedHash
+      ? sharedDraft.save(this.sharedHash, workspace)
+      : saveWorkspace(workspace)
     if (saved) this.savedJson = json
     if (saved === this.state.saveFailed) this.setState({ saveFailed: !saved })
   }
@@ -621,7 +680,11 @@ class PlaygroundSession {
   private handleStorageEvent = (event: StorageEvent) => {
     if (event.key !== WORKSPACE_KEY) return
     const workspace = parseWorkspace(event.newValue)
-    if (!workspace) return
+    if (workspace) this.adopt(workspace)
+  }
+
+  private adopt(workspace: Workspace) {
+    if (this.sharedHash) return
     this.setLanguage(workspace.language)
     this.replaceCode(workspace.code)
     // Saving this back could undo whatever the other tab has typed since.
@@ -631,7 +694,12 @@ class PlaygroundSession {
 
   private handlePageHide = () => {
     this.flushSave()
-    runningFlag.set(false)
+    runningFlag.clear()
+  }
+
+  /** Catches up when the browser brings back a page it had kept in memory. */
+  private handlePageShow = (event: PageTransitionEvent) => {
+    if (event.persisted && !this.state.saveFailed) this.adopt(loadWorkspace())
   }
 }
 
@@ -665,4 +733,4 @@ export function getShortcut(event: ShortcutKeys): SessionCommand | null {
 }
 
 /** Models are global in Monaco, so there can only be one session per page. */
-export const session = new PlaygroundSession()
+export const session = new PlaygroundSession(await readLink())

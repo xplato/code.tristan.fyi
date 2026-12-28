@@ -23,6 +23,7 @@ export const WORKSPACE_KEY = "code.tristan.fyi:workspace"
  * copy of the code over newer code from another.
  */
 const LAYOUTS_KEY = "code.tristan.fyi:layouts"
+const SHARED_KEY = "code.tristan.fyi:shared"
 const RUNNING_KEY = "code.tristan.fyi:running"
 
 export const STARTER_SCRIPTS: Record<ScriptLanguage, string> = {
@@ -110,7 +111,7 @@ export function parseWorkspace(json: string | null): Workspace | null {
   }
 }
 
-// localStorage throws when it's blocked or full, so every access is guarded.
+// Storage throws when it's blocked or full, so every access is guarded.
 
 export function loadWorkspace(): Workspace {
   try {
@@ -120,6 +121,44 @@ export function loadWorkspace(): Workspace {
   } catch {
     return DEFAULT_WORKSPACE
   }
+}
+
+/** Whether the user has code of their own that would be a loss to replace. */
+export function hasSavedCode(): boolean {
+  const { code } = loadWorkspace()
+  const isStarter =
+    code.html === STARTER_CODE.html &&
+    code.css === STARTER_CODE.css &&
+    Object.values(STARTER_SCRIPTS).includes(code.script)
+  return !isStarter && PANES.some((pane) => code[pane].trim() !== "")
+}
+
+/**
+ * Edits to someone's shared code, by the link they came from. They only last as
+ * long as the tab, and never touch the user's own workspace.
+ */
+export const sharedDraft = {
+  load(hash: string): Workspace | null {
+    try {
+      return parseWorkspace(sessionStorage.getItem(SHARED_KEY + hash))
+    } catch {
+      return null
+    }
+  },
+  /** Returns false if the browser refused to store it. */
+  save(hash: string, workspace: Workspace): boolean {
+    try {
+      sessionStorage.setItem(SHARED_KEY + hash, JSON.stringify(workspace))
+      return true
+    } catch {
+      return false
+    }
+  },
+  remove(hash: string) {
+    try {
+      sessionStorage.removeItem(SHARED_KEY + hash)
+    } catch {}
+  },
 }
 
 export function loadLayouts(): Layouts {
@@ -153,21 +192,25 @@ export function saveLayouts(layouts: Layouts) {
 }
 
 /**
- * Set while a run is starting. If it's still there on the next page load, the
- * last run hung the tab.
+ * Holds what is being run while it starts. If that's still there on the next
+ * page load, the last run hung the tab.
  */
 export const runningFlag = {
-  get(): boolean {
+  has(source: string): boolean {
     try {
-      return localStorage.getItem(RUNNING_KEY) !== null
+      return localStorage.getItem(RUNNING_KEY) === source
     } catch {
       return false
     }
   },
-  set(running: boolean) {
+  set(source: string) {
     try {
-      if (running) localStorage.setItem(RUNNING_KEY, "1")
-      else localStorage.removeItem(RUNNING_KEY)
+      localStorage.setItem(RUNNING_KEY, source)
+    } catch {}
+  },
+  clear() {
+    try {
+      localStorage.removeItem(RUNNING_KEY)
     } catch {}
   },
 }

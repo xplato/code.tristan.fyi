@@ -1,8 +1,10 @@
 import {
+  CheckIcon,
   DownloadIcon,
   KeyboardIcon,
   MoonIcon,
   PlayIcon,
+  Share2Icon,
   SparklesIcon,
   SunIcon,
   Trash2Icon,
@@ -15,6 +17,7 @@ import {
   type SessionCommand,
   type SessionState,
 } from "@/lib/playground/session"
+import { cn } from "@/lib/utils"
 
 import { IconButton } from "./icon-button"
 import { SiteName } from "./site-name"
@@ -22,10 +25,12 @@ import { SiteName } from "./site-name"
 export function Toolbar({
   state,
   isDark,
+  isLinkCopied,
   onCommand,
 }: {
   state: SessionState
   isDark: boolean
+  isLinkCopied: boolean
   onCommand: (command: SessionCommand) => void
 }) {
   return (
@@ -55,42 +60,70 @@ export function Toolbar({
           <SparklesIcon className="sm:hidden" />
           <span className="max-sm:sr-only">Format</span>
         </Button>
-        <Button size="sm" onClick={() => onCommand("run")}>
+        <Button
+          size="sm"
+          className="max-sm:size-8 max-sm:p-0"
+          onClick={() => onCommand("run")}
+        >
           <PlayIcon data-icon="inline-start" className="fill-current" />
-          Run
+          <span className="max-sm:sr-only">Run</span>
         </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="px-2 max-sm:size-8 max-sm:p-0"
+          disabled={state.isEmpty}
+          onClick={() => onCommand("share")}
+        >
+          {/* Both labels take up space, so the button doesn't change width. */}
+          <span className="grid place-items-center *:flex *:items-center *:gap-1 *:[grid-area:1/1]">
+            <span className={cn(isLinkCopied && "invisible")}>
+              <Share2Icon />
+              <span className="max-sm:sr-only">Share</span>
+            </span>
+            <span className={cn(!isLinkCopied && "invisible")}>
+              <CheckIcon />
+              <span className="max-sm:sr-only">Copied</span>
+            </span>
+          </span>
+        </Button>
+        <span role="status" className="sr-only">
+          {isLinkCopied && "Share link copied"}
+        </span>
 
-        <IconButton
-          size="icon-sm"
-          label="Download files"
-          disabled={state.isEmpty}
-          onClick={() => void session.download()}
-        >
-          <DownloadIcon />
-        </IconButton>
-        <IconButton
-          size="icon-sm"
-          label="Clear all code"
-          disabled={state.isEmpty}
-          onClick={() => onCommand("clear")}
-        >
-          <Trash2Icon />
-        </IconButton>
-        <IconButton
-          size="icon-sm"
-          label="Keyboard shortcuts"
-          className="max-sm:hidden"
-          onClick={() => onCommand("showShortcuts")}
-        >
-          <KeyboardIcon />
-        </IconButton>
-        <IconButton
-          size="icon-sm"
-          label={isDark ? "Use light mode" : "Use dark mode"}
-          onClick={() => onCommand("toggleTheme")}
-        >
-          {isDark ? <SunIcon /> : <MoonIcon />}
-        </IconButton>
+        <div className="flex">
+          <IconButton
+            size="icon-sm"
+            label="Download files"
+            disabled={state.isEmpty}
+            onClick={() => void session.download()}
+          >
+            <DownloadIcon />
+          </IconButton>
+          <IconButton
+            size="icon-sm"
+            label="Clear all code"
+            disabled={state.isEmpty}
+            onClick={() => onCommand("clear")}
+          >
+            <Trash2Icon />
+          </IconButton>
+          <IconButton
+            size="icon-sm"
+            label="Keyboard shortcuts"
+            className="max-sm:hidden"
+            onClick={() => onCommand("showShortcuts")}
+          >
+            <KeyboardIcon />
+          </IconButton>
+          <IconButton
+            size="icon-sm"
+            label={isDark ? "Use light mode" : "Use dark mode"}
+            onClick={() => onCommand("toggleTheme")}
+          >
+            {isDark ? <SunIcon /> : <MoonIcon />}
+          </IconButton>
+        </div>
       </div>
     </header>
   )
