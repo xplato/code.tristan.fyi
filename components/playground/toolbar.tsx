@@ -1,4 +1,5 @@
 import {
+  BlocksIcon,
   CheckIcon,
   DownloadIcon,
   KeyboardIcon,
@@ -42,7 +43,7 @@ export function Toolbar({
         </p>
       )}
 
-      <div className="ml-auto flex items-center gap-2 max-sm:gap-1">
+      <div className="ml-auto flex items-center gap-2 max-sm:gap-0">
         <label className="mr-1 flex items-center gap-2 text-xs text-muted-foreground max-sm:hidden">
           Auto run
           <Switch
@@ -94,7 +95,23 @@ export function Toolbar({
         <div className="flex">
           <IconButton
             size="icon-sm"
+            label={
+              state.libraries.length > 0
+                ? `Libraries (${state.libraries.length} on)`
+                : "Libraries"
+            }
+            className="relative"
+            onClick={() => onCommand("showLibraries")}
+          >
+            <BlocksIcon />
+            {state.libraries.length > 0 && (
+              <span className="absolute top-1 right-1 size-2 rounded-full bg-primary ring-2 ring-card" />
+            )}
+          </IconButton>
+          <IconButton
+            size="icon-sm"
             label="Download files"
+            className="max-[379px]:hidden"
             disabled={state.isEmpty}
             onClick={() => void session.download()}
           >

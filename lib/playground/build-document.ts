@@ -1,3 +1,4 @@
+import { LIBRARIES, type LibraryId } from "./libraries"
 import type {
   ColorScheme,
   RawLocation,
@@ -80,6 +81,35 @@ export function forceColorScheme(source: string, scheme: ColorScheme | null) {
   )
 }
 
+const EXTERNAL_IMPORT =
+  /@import\s+(?:url\((?:"[^"]*"|'[^']*'|[^)]*)\)|"https?:[^"]*"|'https?:[^']*')[^;]*;/g
+
+/** Turns the CSS pane into what goes in the preview's stylesheet. */
+export function prepareCss(
+  source: string,
+  scheme: ColorScheme | null,
+  libraries: LibraryId[]
+) {
+  const css = forceColorScheme(source, scheme)
+  if (!libraries.includes("tailwind")) return css
+
+  // Browsers ignore these unless they come before all of Tailwind's own CSS.
+  const external: string[] = []
+  const rest = css.replace(EXTERNAL_IMPORT, (rule) => {
+    external.push(rule)
+    return ""
+  })
+  const hasImport = /@import\s+["']tailwindcss/.test(rest)
+  return [
+    ...external,
+    hasImport ? "" : '@import "tailwindcss";',
+    scheme
+      ? `@custom-variant dark { @media ${scheme === "dark" ? "(min-width: 0)" : "(max-width: 0)"} { @slot; } }`
+      : "",
+    rest,
+  ].join(" ")
+}
+
 export function buildDocument({
   html,
   css,
@@ -87,6 +117,7 @@ export function buildDocument({
   mappings,
   storage,
   colorScheme,
+  libraries,
 }: {
   html: string
   css: string
@@ -95,6 +126,7 @@ export function buildDocument({
   storage: StorageAreas
   /** Makes the page light or dark, or null to leave it to the browser. */
   colorScheme: ColorScheme | null
+  libraries: LibraryId[]
 }): PreviewDocument {
   const imports = findImports(script)
 
@@ -129,7 +161,10 @@ export function buildDocument({
     colorScheme
       ? `<style>:root { color-scheme: ${colorScheme} !important }</style>`
       : "",
-    `<style data-playground>${forceColorScheme(css, colorScheme).replace(/<(?=\/style)/gi, "<\\")}</style>`,
+    `<style data-playground${libraries.includes("tailwind") ? ' type="text/tailwindcss"' : ""}>${prepareCss(css, colorScheme, libraries).replace(/<(?=\/style)/gi, "<\\")}</style>`,
+    ...libraries
+      .flatMap((id) => LIBRARIES[id].getScripts(`${html}\n${script}`))
+      .map((url) => `<script crossorigin src="${url}"></script>`),
     "\n",
   ].join("")
 

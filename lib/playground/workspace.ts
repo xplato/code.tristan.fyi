@@ -1,3 +1,5 @@
+import { type LibraryId, parseLibraries } from "./libraries"
+
 export const PANES = ["html", "css", "script"] as const
 export type PaneId = (typeof PANES)[number]
 export type Code = Record<PaneId, string>
@@ -10,6 +12,7 @@ export type Workspace = {
   version: 1
   code: Code
   language: ScriptLanguage
+  libraries: LibraryId[]
   autoRun: boolean
   /** Whether the preview follows the playground's light or dark theme. */
   matchTheme: boolean
@@ -74,6 +77,7 @@ const DEFAULT_WORKSPACE: Workspace = {
   version: 1,
   code: STARTER_CODE,
   language: "typescript",
+  libraries: [],
   autoRun: true,
   matchTheme: false,
 }
@@ -103,6 +107,7 @@ export function parseWorkspace(json: string | null): Workspace | null {
       version: 1,
       code: code as Code,
       language: data.language === "javascript" ? "javascript" : "typescript",
+      libraries: parseLibraries(data.libraries),
       autoRun: data.autoRun !== false,
       matchTheme: data.matchTheme === true,
     }

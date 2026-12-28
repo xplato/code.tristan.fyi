@@ -22,6 +22,7 @@ import { ClearDialog } from "./clear-dialog"
 import { ConsolePane } from "./console-pane"
 import { EditorPane } from "./editor-pane"
 import { KeepDialog } from "./keep-dialog"
+import { LibrariesDialog } from "./libraries-dialog"
 import { PreviewPane } from "./preview-pane"
 import { ResizeHandle } from "./resize-handle"
 import { ShareDialog } from "./share-dialog"
@@ -75,7 +76,7 @@ export default function Playground() {
   const [isPreviewMaximized, setIsPreviewMaximized] = useState(false)
   const editorsSize = useRef(50)
   const [dialog, setDialog] = useState<
-    "shortcuts" | "clear" | "keep" | "share" | null
+    "shortcuts" | "libraries" | "clear" | "keep" | "share" | null
   >(null)
   const { isCopied, share } = useShare()
   const [sharedLink, setSharedLink] = useState<SharedLink | null>(null)
@@ -150,6 +151,9 @@ export default function Playground() {
         break
       case "openPalette":
         openPalette()
+        break
+      case "showLibraries":
+        setDialog("libraries")
         break
       case "showShortcuts":
         setDialog("shortcuts")
@@ -329,6 +333,11 @@ export default function Playground() {
           isPaletteNext.current = false
           openPalette()
         }}
+      />
+      <LibrariesDialog
+        enabled={state.libraries}
+        isOpen={dialog === "libraries"}
+        onOpenChange={(isOpen) => setDialog(isOpen ? "libraries" : null)}
       />
       <ClearDialog
         isOpen={dialog === "clear"}

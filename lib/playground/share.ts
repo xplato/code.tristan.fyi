@@ -1,7 +1,7 @@
-import { type Code, parseWorkspace, type ScriptLanguage } from "./workspace"
+import { parseWorkspace, type Workspace } from "./workspace"
 
 /** What a link carries. Settings and layout stay those of whoever opens it. */
-export type SharedCode = { code: Code; language: ScriptLanguage }
+export type SharedCode = Pick<Workspace, "code" | "language" | "libraries">
 
 /** Someone's shared code, along with the part of the URL it came from. */
 export type OpenedLink = SharedCode & { hash: string }
@@ -34,8 +34,8 @@ function fromBase64Url(text: string) {
  * Packs code into a link. It goes after the "#", which browsers don't send to
  * the server, so only people with the link can see it.
  */
-export async function createLink({ code, language }: SharedCode) {
-  const json = JSON.stringify({ version: 1, code, language })
+export async function createLink({ code, language, libraries }: SharedCode) {
+  const json = JSON.stringify({ version: 1, code, language, libraries })
   const packed = await pipe(
     json,
     new CompressionStream("deflate-raw")
@@ -57,7 +57,8 @@ export async function readLink(): Promise<OpenedLink | "broken" | null> {
     ).text()
     const shared = parseWorkspace(json)
     if (!shared) return "broken"
-    return { hash, code: shared.code, language: shared.language }
+    const { code, language, libraries } = shared
+    return { hash, code, language, libraries }
   } catch {
     return "broken"
   }

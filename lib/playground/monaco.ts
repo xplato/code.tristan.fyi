@@ -10,6 +10,7 @@ import * as html from "monaco-editor/languages/features/html/register"
 import * as typescript from "monaco-editor/languages/features/typescript/register"
 
 import { formatCode } from "./format"
+import type { TypeFile } from "./libraries"
 
 // Monaco can find its language workers under Turbopack, but not its core one.
 // Setting getWorker overrides all of them, so each is listed.
@@ -67,8 +68,25 @@ typescript.javascriptDefaults.setCompilerOptions({
 const untypedModules = [
   { content: 'declare module "*"', filePath: "file:///modules.d.ts" },
 ]
-typescript.typescriptDefaults.setExtraLibs(untypedModules)
-typescript.javascriptDefaults.setExtraLibs(untypedModules)
+
+/** Makes the globals of enabled libraries known to the script pane. */
+export function setLibraryTypes(files: TypeFile[]) {
+  const libs = [...untypedModules, ...files]
+  typescript.typescriptDefaults.setExtraLibs(libs)
+  typescript.javascriptDefaults.setExtraLibs(libs)
+}
+setLibraryTypes([])
+
+/** Stops the CSS pane from warning about rules like Tailwind's @apply. */
+export function setAllowUnknownAtRules(isAllowed: boolean) {
+  const { options } = css.cssDefaults
+  // Missing from Monaco's types, but its CSS service reads it.
+  const lint = { unknownAtRules: isAllowed ? "ignore" : "warning" }
+  css.cssDefaults.setOptions({
+    ...options,
+    lint: { ...options.lint, ...lint },
+  })
+}
 
 // Prettier does the formatting, so turn off the built-in formatters.
 for (const defaults of [html.htmlDefaults, css.cssDefaults]) {

@@ -1,13 +1,19 @@
 import {
   buildDocument,
-  forceColorScheme,
   locate,
+  prepareCss,
   type PreviewDocument,
   type SourceLocation,
 } from "./build-document"
 import { compileScript, type SyntaxProblem } from "./compile"
 import { downloadFiles } from "./download"
-import { autoCloseTags, monaco } from "./monaco"
+import { type LibraryId, loadTypes } from "./libraries"
+import {
+  autoCloseTags,
+  monaco,
+  setAllowUnknownAtRules,
+  setLibraryTypes,
+} from "./monaco"
 import { PreviewFrame } from "./preview-frame"
 import type {
   ColorScheme,
@@ -49,6 +55,7 @@ export type ConsoleEntry = {
 
 export type SessionState = {
   language: ScriptLanguage
+  libraries: LibraryId[]
   autoRun: boolean
   matchTheme: boolean
   /** Whether this is a temporary copy of someone's code, or meant to be. */
@@ -72,6 +79,7 @@ export type SessionCommand =
   | "format"
   | "share"
   | "clear"
+  | "showLibraries"
   | "toggleConsole"
   | "toggleMaximized"
   | "toggleTheme"
@@ -152,6 +160,13 @@ class PlaygroundSession {
   private readonly storage: StorageAreas = { local: {}, session: {} }
   private runId = 0
   private runTimer = 0
+  private cssId = 0
+  private cssTimer = 0
+  /** The last CSS that Tailwind could compile. */
+  private validCss = ""
+  /** CSS whose problem is already in the console. */
+  private reportedCss: string | null = null
+  private hasSuggestions = false
 
   private saveTimer = 0
   /** What this tab last loaded or saved, to skip writes that change nothing. */
@@ -172,10 +187,10 @@ class PlaygroundSession {
 
     let workspace = loadWorkspace()
     if (link && !isBroken) {
-      const { hash, code, language } = link
-      workspace = sharedDraft.load(hash) ?? { ...workspace, code, language }
+      const { hash, ...shared } = link
+      workspace = sharedDraft.load(hash) ?? { ...workspace, ...shared }
     }
-    const { code, language, autoRun, matchTheme } = workspace
+    const { code, language, libraries, autoRun, matchTheme } = workspace
     this.models = {
       html: getModel(code.html, "html", FILES.html),
       css: getModel(code.css, "css", FILES.css),
@@ -183,6 +198,7 @@ class PlaygroundSession {
     }
     this.state = {
       language,
+      libraries,
       autoRun,
       matchTheme,
       shared: isBroken ? "broken" : link && "viewing",
@@ -198,6 +214,7 @@ class PlaygroundSession {
 
     this.savedJson = JSON.stringify(this.getWorkspace())
     for (const pane of PANES) this.watchModel(pane)
+    this.setUpLibraries()
     monaco.editor.onDidChangeMarkers(this.updateProblems)
     window.addEventListener("storage", this.handleStorageEvent)
     window.addEventListener("pagehide", this.handlePageHide)
@@ -359,7 +376,7 @@ class PlaygroundSession {
       const isEmpty = this.isEmpty()
       if (isEmpty !== this.state.isEmpty) this.setState({ isEmpty })
       this.scheduleSave()
-      if (pane === "css") this.updateCss()
+      if (pane === "css") this.scheduleCss()
       else this.scheduleRun()
     })
   }
@@ -393,6 +410,7 @@ class PlaygroundSession {
         () => this.setMatchTheme(!this.state.matchTheme),
       ],
       ["Copy Share Link", () => this.onCommand("share")],
+      ["Libraries", () => this.onCommand("showLibraries")],
       ["Download Files", () => void this.download()],
       ["Keyboard Shortcuts", () => this.onCommand("showShortcuts")],
       [
@@ -438,6 +456,43 @@ class PlaygroundSession {
     this.scheduleRun()
   }
 
+  toggleLibrary(id: LibraryId, isEnabled: boolean) {
+    const others = this.state.libraries.filter((other) => other !== id)
+    this.setLibraries(isEnabled ? [...others, id] : others)
+  }
+
+  private setLibraries(libraries: LibraryId[]) {
+    if (libraries.join() === this.state.libraries.join()) return
+    this.setState({ libraries })
+    this.setUpLibraries()
+    this.scheduleSave()
+    if (!this.state.paused) void this.run({ isManual: false })
+  }
+
+  private get usesTailwind() {
+    return this.state.libraries.includes("tailwind")
+  }
+
+  /** Teaches the editors about the enabled libraries. */
+  private setUpLibraries() {
+    const { libraries } = this.state
+    setAllowUnknownAtRules(this.usesTailwind)
+    void Promise.all(libraries.map(loadTypes)).then((files) => {
+      if (libraries === this.state.libraries) setLibraryTypes(files.flat())
+    })
+    if (!this.usesTailwind || this.hasSuggestions) return
+    this.hasSuggestions = true
+    import("./tailwind").then(
+      ({ registerSuggestions }) =>
+        registerSuggestions(() =>
+          this.usesTailwind
+            ? prepareCss(this.models.css.getValue(), null, this.state.libraries)
+            : null
+        ),
+      () => (this.hasSuggestions = false)
+    )
+  }
+
   setMatchTheme(matchTheme: boolean) {
     this.setState({ matchTheme })
     this.scheduleSave()
@@ -458,6 +513,7 @@ class PlaygroundSession {
       const { code, mappings, syntaxProblem } = await compileScript(
         this.models.script
       )
+      const { css, problem } = await this.readCss()
       if (id !== this.runId || !this.frame) return
       if (syntaxProblem && !isManual && this.document) {
         this.setState({ syntaxProblem })
@@ -466,12 +522,14 @@ class PlaygroundSession {
 
       this.source = {
         html: this.models.html.getValue(),
-        css: this.models.css.getValue(),
+        css,
         script: code,
         mappings,
       }
       this.setState({ paused: null, syntaxProblem: null })
       this.load()
+      this.reportedCss = null
+      if (problem) this.reportCss(problem)
     } catch (error) {
       // The model is disposed mid-compile when switching between TS and JS.
       if (id !== this.runId) return
@@ -488,6 +546,7 @@ class PlaygroundSession {
       ...this.source,
       storage: this.storage,
       colorScheme: this.previewScheme,
+      libraries: this.state.libraries,
     })
     this.expansions.clear()
     this.clearConsole()
@@ -535,14 +594,58 @@ class PlaygroundSession {
     )
   }
 
+  /**
+   * Reads the CSS pane. Tailwind stops for good at the first CSS it can't
+   * compile, so while that's the case, this sticks to the last that worked.
+   */
+  private async readCss(): Promise<{ css: string; problem: string | null }> {
+    const css = this.models.css.getValue()
+    if (!this.usesTailwind) return { css, problem: null }
+    let problem: string | null = null
+    try {
+      const { findProblem } = await import("./tailwind")
+      problem = await findProblem(prepareCss(css, null, this.state.libraries))
+    } catch {
+      // Offline, most likely. The preview will say so.
+    }
+    if (problem === null) this.validCss = css
+    return { css: this.validCss, problem }
+  }
+
+  private reportCss(problem: string) {
+    const css = this.models.css.getValue()
+    if (css === this.reportedCss) return
+    this.reportedCss = css
+    this.addEntry("error", [{ kind: "error", text: `Tailwind: ${problem}` }], {
+      pane: "css",
+      line: 1,
+      column: 1,
+    })
+  }
+
+  private scheduleCss() {
+    window.clearTimeout(this.cssTimer)
+    // Tailwind rejects half-typed rules, so give it finished ones.
+    if (this.usesTailwind) {
+      this.cssTimer = window.setTimeout(() => void this.updateCss(), RUN_DELAY)
+    } else {
+      void this.updateCss()
+    }
+  }
+
   /** Applies CSS to the running page, so its state survives. */
-  private updateCss() {
+  private async updateCss() {
     if (!this.state.autoRun || this.state.paused || !this.source) return
-    this.source.css = this.models.css.getValue()
+    const id = ++this.cssId
+    const { source } = this
+    const { css, problem } = await this.readCss()
+    if (id !== this.cssId || source !== this.source) return
+    source.css = css
     this.frame?.post({
       type: "css",
-      css: forceColorScheme(this.source.css, this.previewScheme),
+      css: prepareCss(css, this.previewScheme, this.state.libraries),
     })
+    if (problem) this.reportCss(problem)
   }
 
   private handleMessage = (message: PreviewMessage) => {
@@ -550,7 +653,7 @@ class PlaygroundSession {
       case "ready":
         runningFlag.clear()
         // Catches CSS edits made while the page was loading.
-        this.updateCss()
+        void this.updateCss()
         break
       case "console":
         this.addEntry(
@@ -659,6 +762,7 @@ class PlaygroundSession {
         script: this.models.script.getValue(),
       },
       language: this.state.language,
+      libraries: this.state.libraries,
       autoRun: this.state.autoRun,
       matchTheme: this.state.matchTheme,
     }
@@ -686,6 +790,7 @@ class PlaygroundSession {
   private adopt(workspace: Workspace) {
     if (this.sharedHash) return
     this.setLanguage(workspace.language)
+    this.setLibraries(workspace.libraries)
     this.replaceCode(workspace.code)
     // Saving this back could undo whatever the other tab has typed since.
     window.clearTimeout(this.saveTimer)
