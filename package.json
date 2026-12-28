@@ -1,5 +1,5 @@
 {
-  "name": "code.hli.sh",
+  "name": "code.tristan.fyi",
   "version": "0.0.1",
   "type": "module",
   "private": true,
@@ -34,7 +34,6 @@
     "@types/react-dom": "^19",
     "eslint": "^10",
     "eslint-config-next": "16.5.3",
-    "playwright": "^1.66.1",
     "prettier-plugin-tailwindcss": "^0.8.1",
     "tailwindcss": "^4",
     "typescript": "^5"

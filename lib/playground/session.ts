@@ -1,0 +1,576 @@
+import {
+  buildDocument,
+  locate,
+  type PreviewDocument,
+  type SourceLocation,
+} from "./build-document"
+import { compileScript, type SyntaxProblem } from "./compile"
+import { autoCloseTags, monaco } from "./monaco"
+import { PreviewFrame } from "./preview-frame"
+import type {
+  ConsoleLevel,
+  ConsoleValue,
+  PreviewMessage,
+  StorageAreas,
+} from "./protocol"
+import {
+  type Code,
+  type LayoutId,
+  loadLayouts,
+  loadWorkspace,
+  PANES,
+  type PaneId,
+  type PanelSizes,
+  parseWorkspace,
+  runningFlag,
+  saveLayouts,
+  saveWorkspace,
+  type ScriptLanguage,
+  STARTER_CODE,
+  STARTER_SCRIPTS,
+  type Workspace,
+  WORKSPACE_KEY,
+} from "./workspace"
+
+export type ConsoleEntry = {
+  id: number
+  level: ConsoleLevel
+  values: ConsoleValue[]
+  location: SourceLocation | null
+  /** How many times in a row this was logged. */
+  count: number
+}
+
+export type SessionState = {
+  language: ScriptLanguage
+  autoRun: boolean
+  entries: ConsoleEntry[]
+  /** Set while an automatic run is held back by code that doesn't parse. */
+  syntaxProblem: SyntaxProblem | null
+  /** Nothing runs automatically until the next manual run. */
+  paused: "crashed" | "stopped" | null
+  isResponsive: boolean
+  saveFailed: boolean
+  /** Errors in each pane, as underlined by the editor. */
+  problems: Record<PaneId, number>
+  formatErrors: Partial<Record<PaneId, string>>
+}
+
+export type SessionCommand =
+  "run" | "format" | "toggleConsole" | "toggleTheme" | { focus: PaneId }
+
+const RUN_DELAY = 400
+const SAVE_DELAY = 250
+const MAX_ENTRIES = 500
+
+const FILES: Record<Exclude<PaneId, "script">, string> = {
+  html: "file:///index.html",
+  css: "file:///styles.css",
+}
+const SCRIPT_FILES: Record<ScriptLanguage, string> = {
+  typescript: "file:///script.ts",
+  javascript: "file:///script.js",
+}
+
+function getModel(code: string, language: string, file: string) {
+  const uri = monaco.Uri.parse(file)
+  // Models are global, so they outlive this module when it hot reloads.
+  const model =
+    monaco.editor.getModel(uri) ??
+    monaco.editor.createModel(code, language, uri)
+  model.updateOptions({
+    tabSize: 2,
+    insertSpaces: true,
+    bracketColorizationOptions: {
+      enabled: false,
+      independentColorPoolPerBracketType: false,
+    },
+  })
+  return model
+}
+
+function replaceText(model: monaco.editor.ITextModel, text: string) {
+  if (model.getValue() === text) return
+  model.pushStackElement()
+  model.pushEditOperations(
+    [],
+    [{ range: model.getFullModelRange(), text }],
+    () => null
+  )
+  model.pushStackElement()
+}
+
+/**
+ * The state of the playground outside of React: Monaco's models hold the code,
+ * and this decides when to compile, run and save it.
+ */
+class PlaygroundSession {
+  readonly initialLayouts = loadLayouts()
+
+  /** Set by the UI, which owns the layout and theme. */
+  onCommand: (command: SessionCommand) => void = () => {}
+
+  private state: SessionState
+  private readonly listeners = new Set<() => void>()
+
+  private readonly models: Record<PaneId, monaco.editor.ITextModel>
+  private readonly editors: Partial<
+    Record<PaneId, monaco.editor.IStandaloneCodeEditor>
+  > = {}
+  private layouts = this.initialLayouts
+
+  private frame: PreviewFrame | null = null
+  private document: PreviewDocument | null = null
+  private readonly storage: StorageAreas = { local: {}, session: {} }
+  private runId = 0
+  private runTimer = 0
+
+  private saveTimer = 0
+  /** What this tab last loaded or saved, to skip writes that change nothing. */
+  private savedJson: string
+
+  private entryId = 0
+  private pendingEntries: ConsoleEntry[] = []
+  private entriesTimer = 0
+
+  constructor() {
+    const { code, language, autoRun } = loadWorkspace()
+    this.models = {
+      html: getModel(code.html, "html", FILES.html),
+      css: getModel(code.css, "css", FILES.css),
+      script: getModel(code.script, language, SCRIPT_FILES[language]),
+    }
+    this.state = {
+      language,
+      autoRun,
+      entries: [],
+      syntaxProblem: null,
+      paused: runningFlag.get() ? "crashed" : null,
+      isResponsive: true,
+      saveFailed: false,
+      problems: { html: 0, css: 0, script: 0 },
+      formatErrors: {},
+    }
+
+    this.savedJson = JSON.stringify(this.getWorkspace())
+    for (const pane of PANES) this.watchModel(pane)
+    monaco.editor.onDidChangeMarkers(this.updateProblems)
+    window.addEventListener("storage", this.handleStorageEvent)
+    window.addEventListener("pagehide", this.handlePageHide)
+    document.addEventListener("visibilitychange", this.flushSave)
+  }
+
+  // --- State -----------------------------------------------------------------
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  getState = () => this.state
+
+  private setState(change: Partial<SessionState>) {
+    this.state = { ...this.state, ...change }
+    for (const listener of this.listeners) listener()
+  }
+
+  // --- Editors ---------------------------------------------------------------
+
+  attachEditor(pane: PaneId, container: HTMLElement) {
+    const editor = monaco.editor.create(container, {
+      model: this.models[pane],
+      automaticLayout: true,
+      ariaLabel: `${pane} editor`,
+      fontFamily: getComputedStyle(container).fontFamily,
+      fontSize: 13,
+      lineHeight: 20,
+      padding: { top: 8, bottom: 8 },
+      // Panes can be short, so let suggestions and hovers extend past them.
+      fixedOverflowWidgets: true,
+      minimap: { enabled: false },
+      stickyScroll: { enabled: false },
+      scrollBeyondLastLine: false,
+      glyphMargin: false,
+      lineNumbersMinChars: 3,
+      overviewRulerLanes: 0,
+      overviewRulerBorder: false,
+      hideCursorInOverviewRuler: true,
+      scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
+      wordWrap: pane === "html" ? "on" : "off",
+      quickSuggestions: { other: true, strings: true, comments: false },
+      wordBasedSuggestions: "off",
+      tabCompletion: "on",
+    })
+    if (pane === "html") autoCloseTags(editor)
+    this.addPaletteActions(editor)
+    // Character widths are measured on creation, maybe before the font loads.
+    void document.fonts.ready.then(() => monaco.editor.remeasureFonts())
+
+    this.editors[pane] = editor
+    return () => {
+      delete this.editors[pane]
+      editor.dispose()
+    }
+  }
+
+  focusEditor(pane: PaneId) {
+    this.editors[pane]?.focus()
+  }
+
+  reveal({ pane, line, column }: SourceLocation) {
+    this.onCommand({ focus: pane })
+    const editor = this.editors[pane]
+    editor?.setPosition({ lineNumber: line, column })
+    editor?.revealLineInCenterIfOutsideViewport(line)
+  }
+
+  /** The palette opens inside an editor, so this picks one with room for it. */
+  openPalette() {
+    const height = (item: monaco.editor.ICodeEditor) =>
+      item.getLayoutInfo().height
+    const editors = Object.values(this.editors)
+    const [tallest] = editors.toSorted((a, b) => height(b) - height(a))
+    const focused = editors.find((item) => item.hasTextFocus())
+    const editor = focused && height(focused) >= 200 ? focused : tallest
+    editor?.focus()
+    editor?.trigger("playground", "editor.action.quickCommand", null)
+  }
+
+  async format() {
+    const formatErrors: SessionState["formatErrors"] = {}
+    for (const pane of PANES) {
+      const model = this.models[pane]
+      try {
+        // Loads Prettier and surfaces syntax errors, which the editor's own
+        // format action would swallow.
+        const { formatCode } = await import("./format")
+        await formatCode(model.getValue(), model.getLanguageId())
+        await this.editors[pane]
+          ?.getAction("editor.action.formatDocument")
+          ?.run()
+      } catch (error) {
+        const [message] = String((error as Error).message).split("\n")
+        formatErrors[pane] = message
+      }
+    }
+    this.setState({ formatErrors })
+    this.flushSave()
+  }
+
+  setLanguage(language: ScriptLanguage) {
+    const previous = this.state.language
+    if (language === previous) return
+    const oldModel = this.models.script
+    const code = oldModel.getValue()
+    this.models.script = getModel(
+      code === STARTER_SCRIPTS[previous] ? STARTER_SCRIPTS[language] : code,
+      language,
+      SCRIPT_FILES[language]
+    )
+    this.watchModel("script")
+
+    const editor = this.editors.script
+    const viewState = editor?.saveViewState() ?? null
+    editor?.setModel(this.models.script)
+    editor?.restoreViewState(viewState)
+    oldModel.dispose()
+
+    this.setState({ language, formatErrors: {} })
+    this.scheduleSave()
+    this.scheduleRun()
+  }
+
+  private replaceCode(code: Code) {
+    for (const pane of PANES) replaceText(this.models[pane], code[pane])
+  }
+
+  private watchModel(pane: PaneId) {
+    this.models[pane].onDidChangeContent(() => {
+      if (this.state.formatErrors[pane]) {
+        const formatErrors = { ...this.state.formatErrors }
+        delete formatErrors[pane]
+        this.setState({ formatErrors })
+      }
+      this.scheduleSave()
+      if (pane === "css") this.updateCss()
+      else this.scheduleRun()
+    })
+  }
+
+  private updateProblems = () => {
+    const count = (pane: PaneId) =>
+      monaco.editor
+        .getModelMarkers({ resource: this.models[pane].uri })
+        .filter(({ severity }) => severity === monaco.MarkerSeverity.Error)
+        .length
+    const problems = {
+      html: count("html"),
+      css: count("css"),
+      script: count("script"),
+    }
+    if (PANES.some((pane) => problems[pane] !== this.state.problems[pane])) {
+      this.setState({ problems })
+    }
+  }
+
+  private addPaletteActions(editor: monaco.editor.IStandaloneCodeEditor) {
+    const actions: [label: string, run: () => void][] = [
+      ["Run", () => this.onCommand("run")],
+      ["Format All Panes", () => this.onCommand("format")],
+      ["Toggle Console", () => this.onCommand("toggleConsole")],
+      ["Toggle Dark Mode", () => this.onCommand("toggleTheme")],
+      ["Toggle Auto Run", () => this.setAutoRun(!this.state.autoRun)],
+      [
+        "Reset to Starter Code",
+        () =>
+          this.replaceCode({
+            ...STARTER_CODE,
+            script: STARTER_SCRIPTS[this.state.language],
+          }),
+      ],
+      [
+        "Clear All Code",
+        () => this.replaceCode({ html: "", css: "", script: "" }),
+      ],
+    ]
+    for (const [label, run] of actions) {
+      editor.addAction({
+        id: `playground.${label.replaceAll(" ", "")}`,
+        label: `Playground: ${label}`,
+        run,
+      })
+    }
+  }
+
+  // --- Running ---------------------------------------------------------------
+
+  attachPreview(container: HTMLElement) {
+    this.frame = new PreviewFrame(
+      container,
+      this.handleMessage,
+      (isResponsive) => this.setState({ isResponsive })
+    )
+    if (!this.state.paused) void this.run({ isManual: false })
+    return () => {
+      this.runId += 1
+      this.frame?.dispose()
+      this.frame = null
+      this.document = null
+    }
+  }
+
+  setAutoRun(autoRun: boolean) {
+    this.setState({ autoRun })
+    this.scheduleSave()
+    this.scheduleRun()
+  }
+
+  async run({ isManual = true } = {}) {
+    window.clearTimeout(this.runTimer)
+    const id = ++this.runId
+    try {
+      const { code, mappings, syntaxProblem } = await compileScript(
+        this.models.script
+      )
+      if (id !== this.runId || !this.frame) return
+      if (syntaxProblem && !isManual && this.document) {
+        this.setState({ syntaxProblem })
+        return
+      }
+
+      this.document = buildDocument({
+        html: this.models.html.getValue(),
+        css: this.models.css.getValue(),
+        script: code,
+        mappings,
+        storage: this.storage,
+      })
+      this.pendingEntries = []
+      this.setState({ entries: [], paused: null, syntaxProblem: null })
+      runningFlag.set(true)
+      this.frame.load(this.document.source)
+    } catch (error) {
+      // The model is disposed mid-compile when switching between TS and JS.
+      if (id !== this.runId) return
+      this.addEntry("error", [
+        { kind: "error", text: `Couldn't compile the script. ${error}` },
+      ])
+    }
+  }
+
+  /** Discards a preview that has stopped responding. */
+  stop() {
+    window.clearTimeout(this.runTimer)
+    this.runId += 1
+    this.frame?.clear()
+    runningFlag.set(false)
+    this.setState({ paused: "stopped" })
+  }
+
+  clearConsole() {
+    this.pendingEntries = []
+    this.setState({ entries: [] })
+  }
+
+  private scheduleRun() {
+    window.clearTimeout(this.runTimer)
+    if (!this.state.autoRun || this.state.paused) return
+    this.runTimer = window.setTimeout(
+      () => void this.run({ isManual: false }),
+      RUN_DELAY
+    )
+  }
+
+  /** Applies CSS to the running page, so its state survives. */
+  private updateCss() {
+    if (!this.state.autoRun || this.state.paused) return
+    this.frame?.post({ type: "css", css: this.models.css.getValue() })
+  }
+
+  private handleMessage = (message: PreviewMessage) => {
+    switch (message.type) {
+      case "ready":
+        runningFlag.set(false)
+        // Catches CSS edits made while the page was loading.
+        this.updateCss()
+        break
+      case "console":
+        this.addEntry(
+          message.level,
+          message.values,
+          this.document && locate(message.location, this.document)
+        )
+        break
+      case "clear":
+        this.clearConsole()
+        break
+      case "storage":
+        this.storage[message.area] = message.data
+        break
+      case "shortcut": {
+        const command = getShortcut({
+          key: message.key,
+          code: message.code,
+          altKey: message.alt,
+          ctrlKey: !message.alt,
+          metaKey: false,
+          shiftKey: false,
+        })
+        if (command) this.onCommand(command)
+        break
+      }
+    }
+  }
+
+  private addEntry(
+    level: ConsoleLevel,
+    values: ConsoleValue[],
+    location: SourceLocation | null = null
+  ) {
+    const entry = { id: ++this.entryId, level, values, location, count: 1 }
+    this.pendingEntries.push(entry)
+    // Batched, so a burst of logs is a single render.
+    if (this.pendingEntries.length === 1) {
+      window.clearTimeout(this.entriesTimer)
+      this.entriesTimer = window.setTimeout(this.flushEntries, 16)
+    }
+  }
+
+  private flushEntries = () => {
+    const key = ({ level, values, location }: ConsoleEntry) =>
+      JSON.stringify([level, values, location])
+    const entries = [...this.state.entries]
+    for (const entry of this.pendingEntries) {
+      const last = entries.at(-1)
+      if (last && key(last) === key(entry)) {
+        entries[entries.length - 1] = { ...last, count: last.count + 1 }
+      } else {
+        entries.push(entry)
+      }
+    }
+    this.pendingEntries = []
+    this.setState({ entries: entries.slice(-MAX_ENTRIES) })
+  }
+
+  // --- Saving ----------------------------------------------------------------
+
+  saveLayout(id: LayoutId, sizes: PanelSizes) {
+    this.layouts = { ...this.layouts, [id]: sizes }
+    saveLayouts(this.layouts)
+  }
+
+  private scheduleSave() {
+    window.clearTimeout(this.saveTimer)
+    this.saveTimer = window.setTimeout(this.flushSave, SAVE_DELAY)
+  }
+
+  private getWorkspace(): Workspace {
+    return {
+      version: 1,
+      code: {
+        html: this.models.html.getValue(),
+        css: this.models.css.getValue(),
+        script: this.models.script.getValue(),
+      },
+      language: this.state.language,
+      autoRun: this.state.autoRun,
+    }
+  }
+
+  private flushSave = () => {
+    window.clearTimeout(this.saveTimer)
+    const workspace = this.getWorkspace()
+    const json = JSON.stringify(workspace)
+    if (json === this.savedJson) return
+    const saved = saveWorkspace(workspace)
+    if (saved) this.savedJson = json
+    if (saved === this.state.saveFailed) this.setState({ saveFailed: !saved })
+  }
+
+  /** Picks up edits from another tab, so the two don't overwrite each other. */
+  private handleStorageEvent = (event: StorageEvent) => {
+    if (event.key !== WORKSPACE_KEY) return
+    const workspace = parseWorkspace(event.newValue)
+    if (!workspace) return
+    this.setLanguage(workspace.language)
+    this.replaceCode(workspace.code)
+    // Saving this back could undo whatever the other tab has typed since.
+    window.clearTimeout(this.saveTimer)
+    this.savedJson = JSON.stringify(this.getWorkspace())
+  }
+
+  private handlePageHide = () => {
+    this.flushSave()
+    runningFlag.set(false)
+  }
+}
+
+/** Maps a key press to a command, or null if it isn't one of ours. */
+export function getShortcut(
+  event: Pick<
+    KeyboardEvent,
+    "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"
+  >
+): SessionCommand | null {
+  const mod = event.ctrlKey || event.metaKey
+  if (event.shiftKey) return null
+  if (event.altKey) {
+    // By position, because Option changes the character on a Mac.
+    const index = ["Digit1", "Digit2", "Digit3"].indexOf(event.code)
+    return !mod && index >= 0 ? { focus: PANES[index] } : null
+  }
+  if (!mod) return null
+  switch (event.key.toLowerCase()) {
+    case "enter":
+      return "run"
+    case "s":
+      return "format"
+    case "j":
+      return "toggleConsole"
+    default:
+      return null
+  }
+}
+
+/** Models are global in Monaco, so there can only be one session per page. */
+export const session = new PlaygroundSession()
